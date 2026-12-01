@@ -1,70 +1,133 @@
-// Entry writer for the make.fun "The Friday Afternoon Alibi" bounty.
-// Reads the one-line entry shipped beside this file, checks it against
-// the competition gate, and copies it byte-for-byte into the output dir.
+// The Friday Afternoon Alibi — entry publisher.
 //
-// Gate (from the kit rules): /output/entry.txt must be UTF-8 text of
-// 1 to 160 characters, not only whitespace, and a single line.
+// What this program does: it takes the one-line alibi stored in
+// entry.txt next to this file, makes sure it fits the bounty gate
+// (UTF-8, between 1 and 160 characters, one line, more than just
+// spaces), and drops an exact byte-for-byte copy at the grader's
+// output location. Nothing about the line is changed on the way.
+//
+// If entry.txt cannot be found, the program says so and stops with
+// a non-zero exit code instead of writing anything.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_CHARS = 160;
+const UPPER_LIMIT = 160;
+const LOWER_LIMIT = 1;
 
-// The entry lives next to this script, so the program works no matter
-// which directory it is launched from.
-const here = dirname(fileURLToPath(import.meta.url));
-const sourcePath = join(here, "entry.txt");
+function scriptDir() {
+  return dirname(fileURLToPath(import.meta.url));
+}
 
-// The grader sets MAKEFUN_OUTPUT_DIR; fall back to /output.
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const outPath = join(outDir, "entry.txt");
+function destinationDir() {
+  const fromEnv = process.env.MAKEFUN_OUTPUT_DIR;
+  return fromEnv && fromEnv.length > 0 ? fromEnv : "/output";
+}
 
-function fail(message) {
-  console.error(`error: ${message}`);
+// Read the shipped line as raw bytes. Keeping bytes (not text) from
+// the very start means the copy we hand over can never drift through
+// an encoding round-trip.
+function loadEntryBytes(path) {
+  if (!existsSync(path)) {
+    return { ok: false, reason: `no entry file at ${path}` };
+  }
+  try {
+    return { ok: true, bytes: readFileSync(path) };
+  } catch (err) {
+    return { ok: false, reason: `could not read ${path}: ${err.message}` };
+  }
+}
+
+// Turn bytes into the text the gate is judged on. A file that is not
+// genuine UTF-8 is rejected here: decoding then re-encoding must give
+// back exactly the bytes we started with, or something was lost.
+function decodeEntry(bytes) {
+  const text = bytes.toString("utf8");
+  const roundTrip = Buffer.from(text, "utf8");
+  if (!roundTrip.equals(bytes)) {
+    return { ok: false, reason: "entry.txt is not valid UTF-8" };
+  }
+  return { ok: true, text };
+}
+
+// The gate, checked in order. The trailing line ending (if any)
+// belongs to the file on disk, not to the line, so it is peeled off
+// before the checks and the untouched bytes are what get written
+// later. A line may also not smuggle in invisible control characters:
+// only ordinary printable text and spaces are allowed.
+function checkGate(text) {
+  let body = text;
+  if (body.endsWith("\r\n")) body = body.slice(0, -2);
+  else if (body.endsWith("\n") || body.endsWith("\r")) body = body.slice(0, -1);
+  const size = Array.from(body).length;
+
+  if (size < LOWER_LIMIT || size > UPPER_LIMIT) {
+    return {
+      ok: false,
+      reason: `entry is ${size} characters, the gate allows ${LOWER_LIMIT} to ${UPPER_LIMIT}`,
+    };
+  }
+  if (body.trim() === "") {
+    return { ok: false, reason: "entry is blank apart from whitespace" };
+  }
+  if (body.includes("\n") || body.includes("\r")) {
+    return { ok: false, reason: "entry must fit on a single line" };
+  }
+  for (const ch of body) {
+    const code = ch.codePointAt(0);
+    if (code < 0x20 && ch !== "\t") {
+      return {
+        ok: false,
+        reason: `entry contains a control character (U+${code.toString(16).padStart(4, "0")})`,
+      };
+    }
+  }
+  return { ok: true, size };
+}
+
+function fingerprint(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+// Write the bytes out and prove the copy is faithful by comparing
+// fingerprints of what went in and what landed on disk.
+function publish(bytes, dir, target) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(target, bytes);
+  const onDisk = readFileSync(target);
+  if (fingerprint(onDisk) !== fingerprint(bytes)) {
+    return { ok: false, reason: "written file does not match entry.txt" };
+  }
+  return { ok: true };
+}
+
+function abort(reason) {
+  console.error(`alibi: ${reason}`);
   process.exit(1);
 }
 
-// 1. Load the shipped entry as raw bytes, so nothing is re-encoded.
-let raw;
-try {
-  raw = readFileSync(sourcePath);
-} catch (err) {
-  fail(`cannot read ${sourcePath}: ${err.code ?? err.message}`);
+function main() {
+  const source = join(scriptDir(), "entry.txt");
+  const outDir = destinationDir();
+  const target = join(outDir, "entry.txt");
+
+  const loaded = loadEntryBytes(source);
+  if (!loaded.ok) abort(loaded.reason);
+
+  const decoded = decodeEntry(loaded.bytes);
+  if (!decoded.ok) abort(decoded.reason);
+
+  const gated = checkGate(decoded.text);
+  if (!gated.ok) abort(gated.reason);
+
+  const done = publish(loaded.bytes, outDir, target);
+  if (!done.ok) abort(done.reason);
+
+  console.log(
+    `alibi: wrote ${loaded.bytes.length} bytes (${gated.size} characters) to ${target}`,
+  );
 }
 
-// 2. Decode as UTF-8 and check the gate. Invalid UTF-8 would be silently
-//    replaced by the decoder, so re-encode and compare to catch it: the
-//    gate requires real UTF-8 text, not a lossy approximation.
-const text = raw.toString("utf8");
-if (!Buffer.from(text, "utf8").equals(raw)) {
-  fail("entry.txt is not valid UTF-8");
-}
-
-// A trailing line ending is part of the file on disk but not part of the
-// line itself, so it is set aside for the checks below and kept in the
-// bytes we write out.
-const line = text.replace(/\r?\n$/, "");
-const chars = [...line];
-
-if (chars.length < 1 || chars.length > MAX_CHARS) {
-  fail(`entry is ${chars.length} characters, must be 1 to ${MAX_CHARS}`);
-}
-if (line.trim().length === 0) {
-  fail("entry is only whitespace");
-}
-if (line.includes("\n") || line.includes("\r")) {
-  fail("entry must be a single line");
-}
-
-// 3. Write the entry out, creating the output directory if needed.
-mkdirSync(outDir, { recursive: true });
-writeFileSync(outPath, raw);
-
-// 4. Read the output back and confirm it matches byte for byte.
-const written = readFileSync(outPath);
-if (!written.equals(raw)) {
-  fail("output file differs from entry.txt after writing");
-}
-
-console.log(`wrote ${raw.length} bytes (${chars.length} characters) to ${outPath}`);
+main();
